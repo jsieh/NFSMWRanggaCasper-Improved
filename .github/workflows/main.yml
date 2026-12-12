@@ -1,10 +1,11 @@
-# Build APK Most Wanted (Android) di runner Linux.
-# Taruh di .github/workflows/build-apk.yml, lalu jalankan dari Actions > Build APK > Run workflow.
+# Build APK Most Wanted dari file ZIP yang ada di repo.
+# Taruh di .github/workflows/build-apk.yml. Di root repo cukup ada:
+#   - zip project (mis. MostWanted-Android-main.zip)
+#   - default_xbe.zip (isi: default.xbe)  -> atau pakai secret XBE_KEY + ci/default.xbe.enc di dalam zip project
+# Jalankan: Actions > Build APK > Run workflow.
 #
-# Secrets yang dibutuhkan:
-#   XBE_KEY           (wajib)    passphrase untuk ci/default.xbe.enc
-# Secrets opsional (tanpa ini APK pakai debug signature, tetap bisa di-install):
-#   KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD
+# Secrets opsional: KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD
+# (tanpa itu APK pakai debug signature, tetap bisa di-install). XBE_KEY hanya jika tidak ada default_xbe.zip.
 name: Build APK
 
 on:
@@ -27,17 +28,37 @@ jobs:
       NDK_VERSION: 28.2.13676358
       CMAKE_VERSION: 3.31.6
       RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    defaults:
+      run:
+        working-directory: proj
 
     steps:
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
+
+      - name: Unzip project
+        working-directory: .
+        run: |
+          proj_zip=""
+          for z in *.zip; do
+            [ -f "$z" ] || continue
+            if unzip -l "$z" | grep -q 'gradlew$'; then proj_zip="$z"; break; fi
+          done
+          if [ -z "$proj_zip" ]; then echo "::error::Tidak ada zip project (yang berisi gradlew) di root repo"; ls -la; exit 1; fi
+          echo "Project zip: $proj_zip"
+          rm -rf tmp proj && mkdir tmp
+          unzip -q "$proj_zip" -d tmp
+          top=$(find tmp -maxdepth 2 -name gradlew -printf '%h\n' | head -1)
+          mv "$top" proj
+          ls proj
 
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
           cache: gradle
+          cache-dependency-path: |
+            proj/**/*.gradle*
+            proj/**/gradle-wrapper.properties
 
       - name: Install tools
         run: |
@@ -52,18 +73,26 @@ jobs:
           echo "$ANDROID_HOME/cmake/$CMAKE_VERSION/bin" >> "$GITHUB_PATH"
           echo "sdk.dir=$ANDROID_HOME" > local.properties
 
-      - name: Decrypt default.xbe
+      - name: Get default.xbe
         env:
           XBE_KEY: ${{ secrets.XBE_KEY }}
         run: |
-          if [ -z "$XBE_KEY" ]; then echo "::error::Secret XBE_KEY belum diisi"; exit 1; fi
-          if [ ! -f ci/default.xbe.enc ]; then echo "::error::ci/default.xbe.enc tidak ada"; exit 1; fi
           mkdir -p assets
-          key="$RUNNER_TEMP/xbe.key"
-          printf '%s' "$XBE_KEY" | tr -d '\r\n' > "$key"
-          openssl enc -d -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 \
-            -in ci/default.xbe.enc -out assets/default.xbe -pass "file:$key"
-          rm -f "$key"
+          xbe_zip=""
+          for z in ../*.zip; do
+            if unzip -l "$z" | grep -q 'default\.xbe$' && ! unzip -l "$z" | grep -q 'gradlew$'; then xbe_zip="$z"; break; fi
+          done
+          if [ -n "$xbe_zip" ]; then
+            echo "default.xbe dari $xbe_zip"
+            unzip -p "$xbe_zip" '*default.xbe' > assets/default.xbe
+          else
+            if [ -z "$XBE_KEY" ]; then echo "::error::Tidak ada default_xbe.zip dan secret XBE_KEY kosong"; exit 1; fi
+            key="$RUNNER_TEMP/xbe.key"
+            printf '%s' "$XBE_KEY" | tr -d '\r\n' > "$key"
+            openssl enc -d -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 \
+              -in ci/default.xbe.enc -out assets/default.xbe -pass "file:$key"
+            rm -f "$key"
+          fi
           sha=$(sha1sum assets/default.xbe | cut -d' ' -f1)
           echo "default.xbe SHA-1 $sha"
           if [ "$sha" != "f636a16af04171089f879a4bed646e185c734233" ]; then
@@ -117,7 +146,7 @@ jobs:
           ./gradlew assembleRelease $GRADLE_ARGS --no-daemon --stacktrace
 
       - name: Name the APK
-        run: mv app/build/outputs/apk/release/app-release.apk "MostWanted-${{ steps.version.outputs.name }}.apk"
+        run: mv app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/MostWanted-${{ steps.version.outputs.name }}.apk"
 
       - uses: actions/upload-artifact@v5
         with:
@@ -133,4 +162,3 @@ jobs:
           files: MostWanted-${{ steps.version.outputs.name }}.apk
           generate_release_notes: true
           make_latest: true
-          
